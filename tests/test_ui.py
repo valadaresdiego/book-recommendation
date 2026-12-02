@@ -621,3 +621,88 @@ def test_candidata_ja_em_quero_ler_avisa_com_o_titulo_dela(conexao: Connection) 
     assert at.warning[0].value == "Torto Arado já está na sua lista Quero ler"
     edicoes = conexao.execute(text("SELECT count(*) FROM edicao")).scalar_one()
     assert edicoes == 0
+
+
+# --- Parecidos de uma Obra do Leitor, em segundo plano (SPEC §7.3) ---
+
+
+def _conteudo_ativo(conexao: Connection, tmp_path: Path) -> None:
+    from codificador_falso import CodificadorDePalavras
+
+    from recomendador.pipeline.conteudo import calcular_conteudo
+    from recomendador.pipeline.execucoes import ativar
+
+    for titulo, descricao in [("Dune", "desert planet spice"), ("Emma", "village matchmaking")]:
+        o = criar_obra(conexao, titulo, ("Autor de " + titulo,))
+        conexao.execute(
+            text("UPDATE obra SET descricao = :d WHERE id = :o"), {"d": descricao, "o": o}
+        )
+    execucao = calcular_conteudo(conexao, CodificadorDePalavras(), tmp_path, k=1).execucao_id
+    ativar(conexao, execucao, tmp_path, forcar=True)
+
+
+def _obra_do_leitor(conexao: Connection, titulo: str, descricao: str) -> int:
+    o = criar_obra(conexao, titulo, ("Frank Herbert",), origem="leitor")
+    conexao.execute(text("UPDATE obra SET descricao = :d WHERE id = :o"), {"d": descricao, "o": o})
+    return o
+
+
+def test_parecidos_carregam_o_modelo_uma_vez_e_saem_em_segundo_plano(
+    conexao: Connection, tmp_path: Path
+) -> None:
+    import componentes
+    from codificador_falso import CodificadorDePalavras
+
+    _conteudo_ativo(conexao, tmp_path)
+    duna = _obra_do_leitor(conexao, "Duna", "desert planet spice Arrakis")
+    messias = _obra_do_leitor(conexao, "O Messias de Duna", "desert planet spice emperor")
+    carregados: list[str] = []
+
+    def carregar(nome: str) -> CodificadorDePalavras:
+        carregados.append(nome)
+        return CodificadorDePalavras()
+
+    parecidos = componentes._Parecidos(carregar)
+    parecidos.pedir(duna)
+    parecidos.pedir(messias)
+    parecidos.esperar()
+
+    assert carregados == ["falso/palavras"]
+    assert not parecidos.em_calculo(duna)
+    for obra in (duna, messias):
+        assert not recomendacao.pendente(conexao, obra)
+        primeiro = conexao.execute(
+            text(
+                "SELECT o.titulo FROM vizinho v JOIN obra o ON o.id = v.vizinho_id "
+                "WHERE v.obra_id = :o ORDER BY v.posicao LIMIT 1"
+            ),
+            {"o": obra},
+        ).scalar_one()
+        assert primeiro == "Dune"
+
+
+def test_parecidos_que_falham_ficam_pendentes_e_a_fila_continua(
+    conexao: Connection, tmp_path: Path
+) -> None:
+    import componentes
+    from codificador_falso import CodificadorDePalavras
+
+    _conteudo_ativo(conexao, tmp_path)
+    duna = _obra_do_leitor(conexao, "Duna", "desert planet spice Arrakis")
+    messias = _obra_do_leitor(conexao, "O Messias de Duna", "desert planet spice emperor")
+    tentativas = iter([RuntimeError("GPU ocupada"), CodificadorDePalavras()])
+
+    def carregar(nome: str) -> CodificadorDePalavras:
+        r = next(tentativas)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    parecidos = componentes._Parecidos(carregar)
+    parecidos.pedir(duna)
+    parecidos.pedir(messias)
+    parecidos.esperar()
+
+    assert recomendacao.pendente(conexao, duna)  # fica para o `atualizar`
+    assert not parecidos.em_calculo(duna)
+    assert not recomendacao.pendente(conexao, messias)
