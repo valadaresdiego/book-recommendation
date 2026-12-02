@@ -1,5 +1,8 @@
 """Peças da UI usadas por mais de uma página. Só chama o que `catalogo` e `estante` exportam."""
 
+import logging
+import queue
+import threading
 import time
 from collections.abc import Callable
 from typing import Literal
@@ -8,6 +11,8 @@ import streamlit as st
 from sqlalchemy import Connection
 
 from recomendador import catalogo, estante, recomendacao
+
+log = logging.getLogger(__name__)
 
 LEITOR = estante.LEITOR_ID
 
@@ -289,7 +294,8 @@ def _gravar(
         st.warning(str(_recusa_relida(e)), icon="📚")
         return
     depois_de_gravar()
-    calcular_parecidos(registrada.obra_id)
+    if calcular_parecidos(registrada.obra_id):
+        aviso += " Os parecidos com este livro estão sendo calculados em segundo plano."
     estado.recomecar()
     estado["inicio"] = None
     st.session_state[estado.chave("salvo")] = aviso
@@ -345,30 +351,86 @@ def _guardar_em_quero_ler(estado: _Estado, r: catalogo.Resolucao, escolha: int |
     _gravar(estado, r, escolha, em_quero_ler)
 
 
-# --- Embedding de uma Obra do Leitor, na hora (SPEC §7.3) ---
+# --- Embedding de uma Obra do Leitor, em segundo plano (SPEC §7.3) ---
 
 
-@st.cache_resource(show_spinner="Carregando o modelo de embedding…")
-def _codificador(nome: str) -> recomendacao.Codificador:
-    return recomendacao.carregar_codificador(nome)
+class _Parecidos:
+    """Uma fila e uma thread só para os Parecidos das Obras do Leitor.
+
+    Carregar o modelo (7,6 GB do Qwen3-4B) leva de 45 a 110 s na primeira Obra depois de
+    abrir o app; com a thread, a página que salvou não espera. A GPU gera um embedding por
+    vez (SPEC §2), na ordem em que as Obras foram salvas. Se falhar (GPU ocupada, modelo
+    ausente), a Obra já está salva e fica pendente para o `atualizar` (SPEC §10).
+    """
+
+    def __init__(self, carregar: Callable[[str], recomendacao.Codificador]) -> None:
+        self._carregar = carregar
+        self._codificador: recomendacao.Codificador | None = None
+        self._fila: queue.Queue[int] = queue.Queue()
+        self._em_calculo: set[int] = set()
+        self._trava = threading.Lock()
+        threading.Thread(target=self._trabalhar, name="parecidos", daemon=True).start()
+
+    def pedir(self, obra_id: int) -> None:
+        with self._trava:
+            if obra_id in self._em_calculo:
+                return
+            self._em_calculo.add(obra_id)
+        self._fila.put(obra_id)
+
+    def em_calculo(self, obra_id: int) -> bool:
+        with self._trava:
+            return obra_id in self._em_calculo
+
+    def esperar(self) -> None:
+        """Até a fila esvaziar (para os testes)."""
+        self._fila.join()
+
+    def _trabalhar(self) -> None:
+        while True:
+            obra_id = self._fila.get()
+            try:
+                self._calcular(obra_id)
+            except Exception:  # noqa: BLE001 — a thread não pode morrer; a Obra fica pendente
+                log.exception("Parecidos da Obra %d ficam para o `atualizar`", obra_id)
+            finally:
+                with self._trava:
+                    self._em_calculo.discard(obra_id)
+                self._fila.task_done()
+
+    def _calcular(self, obra_id: int) -> None:
+        with recomendacao.transacao() as conn:
+            # O `atualizar` pode ter feito o trabalho enquanto a Obra esperava na fila.
+            if not recomendacao.pendente(conn, obra_id):
+                return
+            nome = recomendacao.modelo_de_conteudo_ativo(conn)
+        if self._codificador is None or self._codificador.nome != nome:
+            self._codificador = None  # solta o modelo antigo antes de carregar outro
+            self._codificador = self._carregar(nome)
+        with recomendacao.transacao() as conn:
+            recomendacao.calcular_vizinhos_da_obra(conn, obra_id, self._codificador)
+        depois_de_gravar()
 
 
-def calcular_parecidos(obra_id: int) -> None:
-    """Depois de salvar a Leitura, numa transação à parte: se falhar (GPU ocupada, modelo
-    ausente), a Leitura já está salva e a Obra fica para o `atualizar` (SPEC §10)."""
+@st.cache_resource(show_spinner=False)
+def _parecidos() -> _Parecidos:
+    """Uma por processo do Streamlit, para todas as sessões: o modelo carrega uma vez só."""
+    return _Parecidos(recomendacao.carregar_codificador)
+
+
+def calcular_parecidos(obra_id: int) -> bool:
+    """Depois de salvar a Obra: põe os Parecidos dela na fila, se ela precisa de embedding.
+    Devolve se pôs, para a mensagem avisar que eles vêm depois."""
     with recomendacao.transacao() as conn:
         if not recomendacao.pendente(conn, obra_id):
-            return
-        nome = recomendacao.modelo_de_conteudo_ativo(conn)
-    try:
-        cod = _codificador(nome)
-        with st.spinner("Calculando os parecidos com este livro…"):
-            with recomendacao.transacao() as conn:
-                recomendacao.calcular_vizinhos_da_obra(conn, obra_id, cod)
-    except Exception as e:  # noqa: BLE001 — nada aqui pode desfazer a Leitura salva
-        st.caption(f"Os parecidos ficam para a próxima abertura do app ({e.__class__.__name__}).")
-        return
-    depois_de_gravar()
+            return False
+    _parecidos().pedir(obra_id)
+    return True
+
+
+def parecidos_em_calculo(obra_id: int) -> bool:
+    """Se os Parecidos da Obra ainda estão na fila ou sendo calculados."""
+    return _parecidos().em_calculo(obra_id)
 
 
 # --- Sugestões e página da Obra (R4, R5) ---

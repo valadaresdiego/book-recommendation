@@ -10,6 +10,7 @@ from componentes import (
     dispensar,
     ja_li,
     mostrar_capa,
+    parecidos_em_calculo,
     parei_de_ler,
     quero_ler,
     texto_do_ponto_em_comum,
@@ -21,6 +22,7 @@ from recomendador import recomendacao
 COLUNAS = 5
 SEM_COLEITURA = "Ainda não há dados de outros leitores para este livro"  # texto do PRD
 SEM_PARECIDOS = "Os parecidos com este livro ainda não foram calculados."
+EM_CALCULO = "Os parecidos com este livro estão sendo calculados. Recarregue em instantes."
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -107,5 +109,10 @@ with info:
     if p.descricao:
         st.write(p.descricao)
 
-_vizinhos("Parecidos com este", p.parecidos, SEM_PARECIDOS, "parecido")
+_vizinhos(
+    "Parecidos com este",
+    p.parecidos,
+    EM_CALCULO if parecidos_em_calculo(p.obra_id) else SEM_PARECIDOS,
+    "parecido",
+)
 _vizinhos("Quem leu este também gostou", p.quem_leu, SEM_COLEITURA, "coleitura")
